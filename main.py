@@ -7,7 +7,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-MODEL = "llama-3.3-70b-versatile"
+MODEL = "qwen/qwen3-235b-a22b"
 
 SYSTEM_PROMPT = """Ты — AI-ассистент стоматологической клиники "Dental Care".
 Услуги: Консультация бесплатно, Чистка от 3000, Имплант от 50000.
