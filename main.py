@@ -1,21 +1,51 @@
 import os
 import requests
+from datetime import datetime
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
 
+# === НАСТРОЙКИ КЛИНИКИ (МЕНЯТЬ ПОД КАЖДОГО КЛИЕНТА) ===
+CLINIC_NAME = "Dental Care"
+CLINIC_ADDRESS = "Москва, ул. Стоматологическая, 1"
+CLINIC_PHONE = "+7 (999) 123-45-67"
+CLINIC_HOURS = "Пн-Сб 9:00-21:00, Вс 10:00-18:00"
+
+SERVICES_TEXT = (
+    "📋 Услуги:\n"
+    "• Консультация: 0 руб\n"
+    "• Чистка: от 3000 руб\n"
+    "• Пломба: от 2500 руб\n"
+    "• Имплант: от 50000 руб\n"
+    "• Отбеливание: от 15000 руб"
+)
+
+DOCTORS_TEXT = (
+    "👨‍⚕️ Врачи:\n"
+    "• Иванова М.П. — терапевт (15 лет)\n"
+    "• Петров С.И. — хирург (20 лет)\n"
+    "• Сидорова А.В. — ортодонт (12 лет)"
+)
+
+CONTACTS_TEXT = f"📍 {CLINIC_ADDRESS}\n📞 {CLINIC_PHONE}\n🕐 {CLINIC_HOURS}"
+
+# === ТЕХНИЧЕСКИЕ НАСТРОЙКИ ===
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
-
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = "qwen/qwen3.8-27b"
 
-SYSTEM_PROMPT = """Ты — AI-ассистент стоматологической клиники "Dental Care".
+SYSTEM_PROMPT = f"""Ты — AI-ассистент стоматологической клиники "{CLINIC_NAME}".
 Услуги: Консультация бесплатно, Чистка от 3000, Имплант от 50000.
-Адрес: Москва, ул. Стоматологическая, 1. Тел: +79991234567.
+Адрес: {CLINIC_ADDRESS}. Тел: {CLINIC_PHONE}.
 При записи спрашивай: имя, телефон, дату, услугу. В конце скажи: "Перезвоним в течение 15 минут."
 Отвечай кратко и по делу на русском языке."""
 
+# === НАСТРОЙКИ АДМИНА (CRM-УВЕДОМЛЕНИЯ) ===
+ADMIN_BOT_TOKEN = os.environ.get("ADMIN_BOT_TOKEN")
+ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID")
+
 patient_data = {}
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [
@@ -26,31 +56,36 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("❓ Вопрос AI", callback_data="ask")],
     ]
     await update.message.reply_text(
-        "Здравствуйте! 👋 Я AI-ассистент клиники Dental Care. Чем помочь?",
+        f"Здравствуйте! 👋 Я AI-ассистент клиники {CLINIC_NAME}. Чем помочь?",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
+
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    
     if query.data == "services":
-        await query.message.reply_text("📋 Услуги:\n• Консультация: 0 руб\n• Чистка: от 3000 руб\n• Пломба: от 2500 руб\n• Имплант: от 50000 руб\n• Отбеливание: от 15000 руб")
+        await query.message.reply_text(SERVICES_TEXT)
     elif query.data == "doctors":
-        await query.message.reply_text("👨‍⚕️ Врачи:\n• Иванова М.П. — терапевт (15 лет)\n• Петров С.И. — хирург (20 лет)\n• Сидорова А.В. — ортодонт (12 лет)")
+        await query.message.reply_text(DOCTORS_TEXT)
     elif query.data == "appointment":
         patient_data[update.effective_user.id] = {"step": "name"}
         await query.message.reply_text("📅 Запись на приём. Ваше имя?")
     elif query.data == "contacts":
-        await query.message.reply_text("📍 Москва, ул. Стоматологическая, 1\n📞 +7 (999) 123-45-67\n🕐 Пн-Сб 9:00-21:00, Вс 10:00-18:00")
+        await query.message.reply_text(CONTACTS_TEXT)
     elif query.data == "ask":
         patient_data[update.effective_user.id] = {"step": "question"}
         await query.message.reply_text("❓ Задайте вопрос AI:")
 
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     text = update.message.text
+    
     if user_id in patient_data:
         step = patient_data[user_id].get("step")
+        
         if step == "name":
             patient_data[user_id]["name"] = text
             patient_data[user_id]["step"] = "phone"
@@ -65,6 +100,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Какая услуга вас интересует?")
         elif step == "service":
             patient_data[user_id]["service"] = text
+            # Отправляем уведомление админу
+            await notify_admin(patient_data[user_id])
             print(f"НОВАЯ ЗАПИСЬ: {patient_data[user_id]}")
             del patient_data[user_id]
             await update.message.reply_text("✅ Спасибо! Перезвоним в течение 15 минут для подтверждения.")
@@ -73,18 +110,64 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             response = await ask_groq(text)
             await update.message.reply_text(response)
         return
+    
     response = await ask_groq(text)
     await update.message.reply_text(response)
 
+
 async def ask_groq(user_message: str) -> str:
-    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-    data = {"model": MODEL, "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_message}]}
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json"
+    }
+    data = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_message}
+        ]
+    }
     try:
         response = requests.post(GROQ_API_URL, headers=headers, json=data, timeout=30)
         return response.json()["choices"][0]["message"]["content"]
     except Exception as e:
         print(f"Ошибка Groq: {e}")
-        return "Извините, временный сбой AI. Позвоните: +7 (999) 123-45-67"
+        return f"Извините, временный сбой AI. Позвоните: {CLINIC_PHONE}"
+
+
+async def notify_admin(data: dict):
+    """Отправляет уведомление админу о новой заявке"""
+    if not ADMIN_BOT_TOKEN or not ADMIN_CHAT_ID:
+        print("⚠️ Админ не настроен (ADMIN_BOT_TOKEN или ADMIN_CHAT_ID отсутствуют)")
+        return
+    
+    now = datetime.now().strftime("%d.%m.%Y %H:%M")
+    
+    message = (
+        f"🆕 <b>НОВАЯ ЗАЯВКА</b>\n\n"
+        f"👤 <b>Имя:</b> {data.get('name', 'Не указано')}\n"
+        f"📞 <b>Телефон:</b> {data.get('phone', 'Не указано')}\n"
+        f"📅 <b>Дата:</b> {data.get('datetime', 'Не указано')}\n"
+        f"🦷 <b>Услуга:</b> {data.get('service', 'Не указано')}\n\n"
+        f"⏰ <b>Получено:</b> {now}\n"
+        f"🤖 <b>Бот:</b> {CLINIC_NAME}"
+    )
+    
+    try:
+        url = f"https://api.telegram.org/bot{ADMIN_BOT_TOKEN}/sendMessage"
+        payload = {
+            "chat_id": ADMIN_CHAT_ID,
+            "text": message,
+            "parse_mode": "HTML"
+        }
+        response = requests.post(url, json=payload, timeout=10)
+        if response.status_code == 200:
+            print("✅ Уведомление админу отправлено")
+        else:
+            print(f"❌ Ошибка отправки админу: {response.status_code} {response.text}")
+    except Exception as e:
+        print(f"❌ Ошибка отправки админу: {e}")
+
 
 def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
@@ -94,6 +177,6 @@ def main():
     print("Бот запущен...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
+
 if __name__ == "__main__":
     main()
-    
