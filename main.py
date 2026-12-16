@@ -89,16 +89,19 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    text = update.message.text
+    text = update.message.text.lower().strip()
 
+    # Если в режиме "вопрос AI" — отвечаем и выходим
+    if user_id in patient_data and patient_data[user_id].get("step") == "question":
+        patient_data.pop(user_id, None)
+        await update.message.reply_text(await ask_groq(text))
+        return
+
+    # Если в процессе пошаговой записи — продолжаем
     if user_id in patient_data:
         step = patient_data[user_id].get("step")
 
-        if step == "question":
-            patient_data.pop(user_id, None)
-            await update.message.reply_text(await ask_groq(text))
-            return
-
+        # Вопрос со знаком "?" — отвечаем через AI, не сдвигая шаг
         if "?" in text:
             await update.message.reply_text(await ask_groq(text))
             return
@@ -123,6 +126,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("✅ Спасибо! Перезвоним в течение 15 минут для подтверждения.")
         return
 
+    # Свободный текст: проверяем, хочет ли пользователь записаться
+    booking_phrases = ["запишит", "хочу запис", "запись на", "запиши меня", "забронируй", "хочу прий"]
+    if any(phrase in text for phrase in booking_phrases):
+        patient_data[user_id] = {"step": "name"}
+        await update.message.reply_text("📅 Отлично! Как вас зовут?")
+        return
+
+    # Обычный вопрос к AI
     await update.message.reply_text(await ask_groq(text))
 
 
