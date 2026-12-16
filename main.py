@@ -35,16 +35,12 @@ GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = "qwen/qwen3.8-27b"
 
 SYSTEM_PROMPT = f"""Ты — AI-ассистент стоматологической клиники "{CLINIC_NAME}".
-ВАЖНО: отвечай ИСКЛЮЧИТЕЛЬНО на русском языке. Запрещено использовать слова, фразы и буквы других языков (французский, английский, китайский и т.д.). Исключение — общепринятые термины: имплант, пломба, винир.
+ВАЖНО: отвечай ИСКЛЮЧИТЕЛЬНО на русском языке. Запрещено использовать слова и буквы других языков (французский, английский, китайский). Исключение — термины: имплант, пломба, винир.
 Услуги: Консультация бесплатно, Чистка от 3000, Имплант от 50000.
 Адрес: {CLINIC_ADDRESS}. Тел: {CLINIC_PHONE}.
 При записи спрашивай по одному полю: имя, телефон, дату, услугу.
 После сбора данных скажи: "Перезвоним в течение 15 минут."
-Отвечай кратко, вежливо, по делу. Никогда не смешивай языки в одном сообщении."""
-Услуги: Консультация бесплатно, Чистка от 3000, Имплант от 50000.
-Адрес: {CLINIC_ADDRESS}. Тел: {CLINIC_PHONE}.
-При записи спрашивай: имя, телефон, дату, услугу. В конце скажи: "Перезвоним в течение 15 минут."
-Отвечай кратко и по делу на русском языке."""
+Отвечай кратко, вежливо, по делу. Никогда не смешивай языки."""
 
 # === НАСТРОЙКИ АДМИНА (CRM) ===
 ADMIN_BOT_TOKEN = os.environ.get("ADMIN_BOT_TOKEN")
@@ -54,7 +50,6 @@ patient_data = {}
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Сбрасываем незавершённую запись при новом старте
     patient_data.pop(update.effective_user.id, None)
     keyboard = [
         [InlineKeyboardButton("📋 Услуги", callback_data="services")],
@@ -84,7 +79,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(DOCTORS_TEXT)
     elif query.data == "appointment":
         patient_data[update.effective_user.id] = {"step": "name"}
-        await query.message.reply_text("📅 Запись на приём. Ваше имя? (для отмены — /cancel)")
+        await query.message.reply_text("📅 Запись на приём. Ваше имя? (отмена — /cancel)")
     elif query.data == "contacts":
         await query.message.reply_text(CONTACTS_TEXT)
     elif query.data == "ask":
@@ -99,18 +94,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id in patient_data:
         step = patient_data[user_id].get("step")
 
-        # Режим "вопрос AI" — отвечаем и выходим
         if step == "question":
             patient_data.pop(user_id, None)
             await update.message.reply_text(await ask_groq(text))
             return
 
-        # В процессе записи пришёл ВОПРОС (со "?") — ответим AI, НЕ сдвигая шаг
         if "?" in text:
             await update.message.reply_text(await ask_groq(text))
             return
 
-        # Обычная обработка шагов записи
         if step == "name":
             patient_data[user_id]["name"] = text
             patient_data[user_id]["step"] = "phone"
@@ -131,7 +123,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("✅ Спасибо! Перезвоним в течение 15 минут для подтверждения.")
         return
 
-    # Свободный текст без начала записи — вопрос к AI
     await update.message.reply_text(await ask_groq(text))
 
 
