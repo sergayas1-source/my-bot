@@ -4,7 +4,7 @@ from datetime import datetime
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
 
-# === НАСТРОЙКИ КЛИНИКИ (МЕНЯТЬ ПОД КАЖДОГО КЛИЕНТА) ===
+# === НАСТРОЙКИ КЛИНИКИ (МЕНЯТЬ ПОД КЛИЕНТА) ===
 CLINIC_NAME = "Dental Care"
 CLINIC_ADDRESS = "Москва, ул. Стоматологическая, 1"
 CLINIC_PHONE = "+7 (999) 123-45-67"
@@ -37,10 +37,10 @@ MODEL = "qwen/qwen3.8-27b"
 SYSTEM_PROMPT = f"""Ты — AI-ассистент стоматологической клиники "{CLINIC_NAME}".
 Услуги: Консультация бесплатно, Чистка от 3000, Имплант от 50000.
 Адрес: {CLINIC_ADDRESS}. Тел: {CLINIC_PHONE}.
-При записи советуй нажать на кнопку "📅 Записаться", спрашивай: имя, телефон, дату, услугу. В конце скажи: "Перезвоним в течение 15 минут."
+При записи спрашивай: имя, телефон, дату, услугу. В конце скажи: "Перезвоним в течение 15 минут."
 Отвечай кратко и по делу на русском языке."""
 
-# === НАСТРОЙКИ АДМИНА (CRM-УВЕДОМЛЕНИЯ) ===
+# === НАСТРОЙКИ АДМИНА (CRM) ===
 ADMIN_BOT_TOKEN = os.environ.get("ADMIN_BOT_TOKEN")
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID")
 
@@ -48,6 +48,8 @@ patient_data = {}
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Сбрасываем незавершённую запись при новом старте
+    patient_data.pop(update.effective_user.id, None)
     keyboard = [
         [InlineKeyboardButton("📋 Услуги", callback_data="services")],
         [InlineKeyboardButton("👨‍⚕️ Врачи", callback_data="doctors")],
@@ -61,17 +63,22 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    patient_data.pop(update.effective_user.id, None)
+    await update.message.reply_text("❌ Запись отменена. Начать заново: /start")
+
+
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
+
     if query.data == "services":
         await query.message.reply_text(SERVICES_TEXT)
     elif query.data == "doctors":
         await query.message.reply_text(DOCTORS_TEXT)
     elif query.data == "appointment":
         patient_data[update.effective_user.id] = {"step": "name"}
-        await query.message.reply_text("📅 Запись на приём. Ваше имя?")
+        await query.message.reply_text("📅 Запись на приём. Ваше имя? (для отмены — /cancel)")
     elif query.data == "contacts":
         await query.message.reply_text(CONTACTS_TEXT)
     elif query.data == "ask":
@@ -82,10 +89,22 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     text = update.message.text
-    
+
     if user_id in patient_data:
         step = patient_data[user_id].get("step")
-        
+
+        # Режим "вопрос AI" — отвечаем и выходим
+        if step == "question":
+            patient_data.pop(user_id, None)
+            await update.message.reply_text(await ask_groq(text))
+            return
+
+        # В процессе записи пришёл ВОПРОС (со "?") — ответим AI, НЕ сдвигая шаг
+        if "?" in text:
+            await update.message.reply_text(await ask_groq(text))
+            return
+
+        # Обычная обработка шагов записи
         if step == "name":
             patient_data[user_id]["name"] = text
             patient_data[user_id]["step"] = "phone"
@@ -100,26 +119,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Какая услуга вас интересует?")
         elif step == "service":
             patient_data[user_id]["service"] = text
-            # Отправляем уведомление админу
             await notify_admin(patient_data[user_id])
             print(f"НОВАЯ ЗАПИСЬ: {patient_data[user_id]}")
-            del patient_data[user_id]
+            patient_data.pop(user_id, None)
             await update.message.reply_text("✅ Спасибо! Перезвоним в течение 15 минут для подтверждения.")
-        elif step == "question":
-            del patient_data[user_id]
-            response = await ask_groq(text)
-            await update.message.reply_text(response)
         return
-    
-    response = await ask_groq(text)
-    await update.message.reply_text(response)
+
+    # Свободный текст без начала записи — вопрос к AI
+    await update.message.reply_text(await ask_groq(text))
 
 
 async def ask_groq(user_message: str) -> str:
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json"
-    }
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     data = {
         "model": MODEL,
         "messages": [
@@ -136,35 +147,24 @@ async def ask_groq(user_message: str) -> str:
 
 
 async def notify_admin(data: dict):
-    """Отправляет уведомление админу о новой заявке"""
     if not ADMIN_BOT_TOKEN or not ADMIN_CHAT_ID:
-        print("⚠️ Админ не настроен (ADMIN_BOT_TOKEN или ADMIN_CHAT_ID отсутствуют)")
+        print("⚠️ Админ не настроен (ADMIN_BOT_TOKEN или ADMIN_CHAT_ID)")
         return
-    
     now = datetime.now().strftime("%d.%m.%Y %H:%M")
-    
     message = (
         f"🆕 <b>НОВАЯ ЗАЯВКА</b>\n\n"
-        f"👤 <b>Имя:</b> {data.get('name', 'Не указано')}\n"
-        f"📞 <b>Телефон:</b> {data.get('phone', 'Не указано')}\n"
-        f"📅 <b>Дата:</b> {data.get('datetime', 'Не указано')}\n"
-        f"🦷 <b>Услуга:</b> {data.get('service', 'Не указано')}\n\n"
+        f"👤 <b>Имя:</b> {data.get('name', '—')}\n"
+        f"📞 <b>Телефон:</b> {data.get('phone', '—')}\n"
+        f"📅 <b>Дата:</b> {data.get('datetime', '—')}\n"
+        f"🦷 <b>Услуга:</b> {data.get('service', '—')}\n\n"
         f"⏰ <b>Получено:</b> {now}\n"
         f"🤖 <b>Бот:</b> {CLINIC_NAME}"
     )
-    
     try:
         url = f"https://api.telegram.org/bot{ADMIN_BOT_TOKEN}/sendMessage"
-        payload = {
-            "chat_id": ADMIN_CHAT_ID,
-            "text": message,
-            "parse_mode": "HTML"
-        }
-        response = requests.post(url, json=payload, timeout=10)
-        if response.status_code == 200:
-            print("✅ Уведомление админу отправлено")
-        else:
-            print(f"❌ Ошибка отправки админу: {response.status_code} {response.text}")
+        payload = {"chat_id": ADMIN_CHAT_ID, "text": message, "parse_mode": "HTML"}
+        r = requests.post(url, json=payload, timeout=10)
+        print("✅ Уведомление админу отправлено" if r.status_code == 200 else f"❌ Ошибка админу: {r.status_code} {r.text}")
     except Exception as e:
         print(f"❌ Ошибка отправки админу: {e}")
 
@@ -172,6 +172,7 @@ async def notify_admin(data: dict):
 def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     print("Бот запущен...")
