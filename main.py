@@ -158,7 +158,7 @@ async def notify_admin(data: dict):
     if not ADMIN_BOT_TOKEN or not ADMIN_CHAT_ID:
         print("⚠️ Админ не настроен (ADMIN_BOT_TOKEN или ADMIN_CHAT_ID)")
         return
-    now = datetime.now().strftime("%d.%m.%Y %H:%M")
+    now = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M")
     message = (
         f"🆕 <b>НОВАЯ ЗАЯВКА</b>\n\n"
         f"👤 <b>Имя:</b> {data.get('name', '—')}\n"
