@@ -4,24 +4,22 @@ from datetime import datetime, timezone, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
 
-# === НАСТРОЙКИ КЛИНИКИ (МЕНЯТЬ ПОД КЛИЕНТА) ===
+# === НАСТРОЙКИ КЛИНИКИ ===
 CLINIC_NAME = "Dental Care"
 CLINIC_ADDRESS = "Москва, ул. Стоматологическая, 1"
 CLINIC_PHONE = "+7 (999) 123-45-67"
-TIMEZONE_OFFSET = 3   # 3=Минск/Москва, 5=Астана, 4=Дубай
-DAYS_AHEAD = 14       # сколько дней вперёд показывать
+TIMEZONE_OFFSET = 3
+DAYS_AHEAD = 14
 WD_NAMES = {0:"Пн",1:"Вт",2:"Ср",3:"Чт",4:"Пт",5:"Сб",6:"Вс"}
 
-# === ВРАЧИ (у каждого своё расписание) ===
-# days: 0=Пн ... 6=Вс | open/close: часы приёма
+# === ВРАЧИ ===
 DOCTORS = {
     "ivanova":  {"name": "Иванова М.П.", "spec": "терапевт",  "exp": "15 лет", "days": [0,1,2,3,4],   "open": 9,  "close": 18},
     "petrov":   {"name": "Петров С.И.",  "spec": "хирург",    "exp": "20 лет", "days": [1,3,5],       "open": 10, "close": 16},
     "sidorova": {"name": "Сидорова А.В.","spec": "ортодонт",  "exp": "12 лет", "days": [0,2,4,5],     "open": 9,  "close": 20},
 }
 
-# === УСЛУГИ (привязка к врачам + длительность) ===
-# doctors: список ключей врачей, которые делают эту услугу
+# === УСЛУГИ ===
 SERVICES = {
     "consult":  {"name": "Консультация",  "duration": 30,  "price": "бесплатно",     "doctors": ["ivanova", "sidorova"]},
     "cleaning": {"name": "Чистка",        "duration": 60,  "price": "от 3000 руб",   "doctors": ["ivanova"]},
@@ -35,6 +33,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODEL = "qwen/qwen3.8-27b"
+GOOGLE_SCRIPT_URL = os.environ.get("GOOGLE_SCRIPT_URL")
 
 # === АДМИН (CRM) ===
 ADMIN_BOT_TOKEN = os.environ.get("ADMIN_BOT_TOKEN")
@@ -42,23 +41,80 @@ ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID")
 
 TZ = timezone(timedelta(hours=TIMEZONE_OFFSET))
 patient_data = {}
-# busy_slots: {date_str: {doctor_key: [(start_min, end_min), ...]}}
-busy_slots = {}
 
 
+# === ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ===
 def min_from_time(h, m=0):
     return h * 60 + m
 
 def time_from_min(total_min):
     return f"{total_min // 60:02d}:{total_min % 60:02d}"
 
+def time_to_min(t_str):
+    h, m = map(int, t_str.split(":"))
+    return h * 60 + m
+
+
+# === РАБОТА С GOOGLE SHEETS ===
+def get_busy_slots_from_sheets(date_str, doctor_key):
+    """Получить занятые слоты из Google Sheets."""
+    if not GOOGLE_SCRIPT_URL:
+        return []
+    try:
+        r = requests.post(GOOGLE_SCRIPT_URL, json={
+            "action": "get_slots",
+            "date": date_str,
+            "doctor": DOCTORS[doctor_key]["name"]
+        }, timeout=10)
+        if r.status_code != 200:
+            print(f"⚠️ Sheets вернул {r.status_code}")
+            return []
+        data = r.json().get("busy", [])
+        result = []
+        for s in data:
+            start = time_to_min(s["start"]) if isinstance(s["start"], str) else s["start"]
+            end = time_to_min(s["end"]) if isinstance(s["end"], str) else s["end"]
+            result.append((start, end))
+        return result
+    except Exception as e:
+        print(f"❌ Ошибка получения слотов: {e}")
+        return []
+
+
+def save_booking_to_sheets(booking: dict):
+    """Сохранить заявку в Google Sheets."""
+    if not GOOGLE_SCRIPT_URL:
+        print("⚠️ GOOGLE_SCRIPT_URL не настроен")
+        return False
+    try:
+        r = requests.post(GOOGLE_SCRIPT_URL, json={
+            "action": "add_booking",
+            "service": booking["service"],
+            "doctor": booking["doctor"],
+            "date": booking["date"],
+            "time": booking["time"],
+            "duration": booking["duration"],
+            "name": booking["name"],
+            "phone": booking["phone"]
+        }, timeout=15)
+        if r.status_code == 200:
+            print("✅ Заявка записана в Google Sheets")
+            return True
+        else:
+            print(f"❌ Sheets вернул {r.status_code}: {r.text}")
+            return False
+    except Exception as e:
+        print(f"❌ Ошибка записи в Sheets: {e}")
+        return False
+
+
+# === ГЕНЕРАЦИЯ СЛОТОВ ===
 def gen_slots(service_key, doctor_key, date_obj):
-    """Свободные слоты услуги у врача на дату."""
     doc = DOCTORS[doctor_key]
     dur = SERVICES[service_key]["duration"]
     if date_obj.weekday() not in doc["days"]:
         return []
-    busy = busy_slots.get(date_obj.isoformat(), {}).get(doctor_key, [])
+    busy = get_busy_slots_from_sheets(date_obj.isoformat(), doctor_key)
     now = datetime.now(TZ)
     slots = []
     t = min_from_time(doc["open"])
@@ -73,8 +129,8 @@ def gen_slots(service_key, doctor_key, date_obj):
         t += dur
     return slots
 
+
 def gen_dates(service_key, doctor_key):
-    """Дни, когда у врача есть свободные окна для услуги."""
     doc = DOCTORS[doctor_key]
     out = []
     d = datetime.now(TZ).date()
@@ -86,13 +142,8 @@ def gen_dates(service_key, doctor_key):
         scanned += 1
     return out
 
-def book_slot(service_key, doctor_key, date_str, time_str):
-    dur = SERVICES[service_key]["duration"]
-    h, m = map(int, time_str.split(":"))
-    start = min_from_time(h, m)
-    busy_slots.setdefault(date_str, {}).setdefault(doctor_key, []).append((start, start + dur))
 
-
+# === ТЕКСТЫ ===
 def services_text():
     return "📋 Услуги:\n" + "\n".join(
         f"• {s['name']} — {s['price']} ({s['duration']} мин)" for s in SERVICES.values()
@@ -118,6 +169,7 @@ SYSTEM_PROMPT = f"""Ты — AI-ассистент стоматологичес�
 Отвечай кратко, вежливо, по делу."""
 
 
+# === ОБРАБОТЧИКИ ===
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     patient_data.pop(update.effective_user.id, None)
     keyboard = [
@@ -262,8 +314,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif step == "phone":
             patient_data[uid]["phone"] = text
             p = patient_data.pop(uid)
-            book_slot(p["service_key"], p["doctor_key"], p["date"], p["time"])
-            await notify_admin(p)
+            booking = {
+                "service": p["service"],
+                "doctor": p["doctor"],
+                "date": p["date"],
+                "time": p["time"],
+                "duration": SERVICES[p["service_key"]]["duration"],
+                "name": p["name"],
+                "phone": p["phone"]
+            }
+            sheets_ok = save_booking_to_sheets(booking)
+            await notify_admin(booking)
             dur = SERVICES[p["service_key"]]["duration"]
             await update.message.reply_text(
                 f"✅ Вы записаны!\n"
@@ -297,19 +358,18 @@ async def ask_groq(user_message: str) -> str:
         return f"Извините, временный сбой AI. Позвоните: {CLINIC_PHONE}"
 
 
-async def notify_admin(data: dict):
+async def notify_admin(booking: dict):
     if not ADMIN_BOT_TOKEN or not ADMIN_CHAT_ID:
         print("⚠️ Админ не настроен")
         return
     now = datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
-    dur = SERVICES.get(data.get("service_key", ""), {}).get("duration", "?")
     message = (
         f"🆕 <b>НОВАЯ ЗАПИСЬ</b>\n\n"
-        f"👨‍⚕️ <b>Врач:</b> {data.get('doctor','—')}\n"
-        f"🦷 <b>Услуга:</b> {data.get('service','—')} ({dur} мин)\n"
-        f"📅 <b>Дата:</b> {data.get('date','—')} в {data.get('time','—')}\n"
-        f"👤 <b>Имя:</b> {data.get('name','—')}\n"
-        f"📞 <b>Телефон:</b> {data.get('phone','—')}\n\n"
+        f"👨‍⚕️ <b>Врач:</b> {booking.get('doctor','—')}\n"
+        f"🦷 <b>Услуга:</b> {booking.get('service','—')} ({booking.get('duration','?')} мин)\n"
+        f"📅 <b>Дата:</b> {booking.get('date','—')} в {booking.get('time','—')}\n"
+        f"👤 <b>Имя:</b> {booking.get('name','—')}\n"
+        f"📞 <b>Телефон:</b> {booking.get('phone','—')}\n\n"
         f"⏰ <b>Получено:</b> {now}\n🤖 <b>Бот:</b> {CLINIC_NAME}"
     )
     try:
